@@ -7944,6 +7944,10 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        # after a budget wrap-up the answer may echo the wrap-up itself, again and again until max_tokens (GLM 5.3
+        # Flash): an echo of its sentence or of the closing tag in the answer ends the reply there
+        wrapped, echo_text = False, ""
+        wrap_echoes = (REASONING_WRAP_UP.strip().partition("\n")[0], getattr(parser, "think_end", None) or "</think>")
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8153,12 +8157,20 @@ class Service:
                                 if now_pc - last_print_pc >= 1.0:
                                     last_print = self._progress(last_print, st=st)
                                     last_print_pc = now_pc
+                                echoed = False
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
+                                    if wrapped and ev.kind == "content":
+                                        echo_text = (echo_text + (ev.text or ""))[-512:]
+                                        echoed = echoed or any(e and e in echo_text for e in wrap_echoes)
                                     yield "event", ev
+                                if echoed:
+                                    print("[strata] the answer repeated the thinking wrap-up: ended here", flush=True)
+                                    finish = "stop"
+                                    break
                                 if evs:
                                     last_out = now_pc
                                 elif now_pc - last_out >= KEEPALIVE_S:
@@ -8353,6 +8365,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
+                            wrapped = True
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
