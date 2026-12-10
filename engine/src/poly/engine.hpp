@@ -376,6 +376,10 @@ public:
         return v > 0 ? std::min(v, n_vocab_) : n_vocab_;
     }
     int n_embd() const { return n_embd_; }
+    /// The model's layers, without a draft block (a control vector's rows are indexed by them).
+    int n_layers() const { return n_layer_; }
+    /// The residual streams a token carries (streams(), public for a control vector's loader).
+    int residual_streams() const { return streams(); }
     int max_context() const { return opt_.max_context; }
     int threads() const { return workers_ ? workers_->threads() : 0; }
     /// fn(0..n-1) on the CPU threads, returning when all are done (Workers::run()); fn must not throw.

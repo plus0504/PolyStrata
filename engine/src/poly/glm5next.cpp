@@ -1,6 +1,8 @@
 // src/poly/glm5next.cpp - GLM 5.3 Flash's layers.  The reference for the math is llama.cpp's glm5-next graph.
 #include "glm5next.hpp"
 
+#include "strata/kernels/cvec.hpp"
+
 #include "mmq.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -83,7 +85,19 @@ void Glm5Next::check_draft_block() {
 int Glm5Next::streams() const { return kHc; }
 
 // The routed experts' sum goes back into the residual streams.
-void Glm5Next::layer_tail(Layer&, int, int n) { hc_post(fo_, hcw_, r_, n_embd_, n, st_); }
+void Glm5Next::layer_tail(Layer&, int il, int n) {
+    hc_post(fo_, hcw_, r_, n_embd_, n, st_);
+    steer(il, n);
+}
+
+// --control-vector-scaled (project mode: the refusal direction taken out of every stream): after layer il's FFN
+// write, as llama.cpp's build_cvec(res_hc, il) after the layer's second hc combine.  The draft block (il ==
+// n_layer_) is never steered: the vector has no row for it.
+void Glm5Next::steer(int il, int n) {
+    const auto& cv = strata::kernels::cvec();
+    if (il < n_layer_ && cv.covers(il))
+        strata::kernels::cvec_apply(r_, il, n, (int64_t) kHc * n_embd_, nullptr, 0, nullptr, 0, false, st_);
+}
 
 // The weights a layer's head mixes the streams with are the ones its tail puts the experts' sum back with.
 void Glm5Next::shift_rows(ptrdiff_t by) {
@@ -601,6 +615,7 @@ void Glm5Next::layer_head(Layer& L, int il, int n) {
         dense_ffn(B, il, n);
         dbg("ffn", il, fo_, n_embd_);
         hc_post(fo_, hcw_, r_, n_embd_, n, st_);
+        steer(il, n);
     } else if (!batched(L, n)) {
         moe_router(L, n);
     }
