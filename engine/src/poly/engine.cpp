@@ -3476,6 +3476,24 @@ void Engine::resize_card_cache(int mib) {
     // requests; unfreeze_experts() ends the freeze before one begins).  STRATA_GPU_EXPERTS holds it for the run.
     if (freeze_experts_ || expert_cap_ >= 0) return;
     OnCard here(device_, split_);
+#if !defined(STRATA_GPU_METAL)
+    // With VMM the cache moves by the difference only: shrink_cache() gives up its least used experts from the end and
+    // loads nothing, grow_cache() maps more and brings in the most used ones it lacks (as mind_vram() does).  Emptying
+    // and filling it again took 20.7 s for GLM 5.3 Flash's 82 GiB on a GH200, every time an on-demand picture reader
+    // came or went.  STRATA_RESIZE_REFILL=1 keeps the old refill.
+    if (vmm_ && exp_ && !(std::getenv("STRATA_RESIZE_REFILL") && std::atoi(std::getenv("STRATA_RESIZE_REFILL")) != 0)) {
+        sync_st("resize");
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
+        // as fill_expert_cache() sets it, so that mind_vram() keeps this reserve from now on
+        reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) : default_reserve_mib(total_b, ram_tight_);
+        const size_t reserve = size_t(reserve_mib_) << 20;
+        if (free_b < reserve) shrink_cache(reserve - free_b);
+        else if (free_b > reserve + kArenaPiece) grow_cache(free_b - reserve);
+        return;
+    }
+#endif
 #if defined(STRATA_GPU_METAL)
     // Every Metal graph retains its indirect resources, including in the legacy memory mode.
     metal_sync_memory();

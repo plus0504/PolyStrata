@@ -6189,6 +6189,16 @@ class Service:
         took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
         on_cpu = getattr(v, "on_cpu", False)
         print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+        if not on_cpu and self.vision_held and self._is_poly_engine() and hasattr(self.engine, "vram") and self.loaded():
+            # strata-poly keeps its reserve free from now on (mind_vram): with elastic_mib still in it, the encoder's VRAM
+            # counted as missing and its pressure guard gave up ~160 more experts.  The encoder holds its room now, so
+            # the startup reserve is what has to stay free (_vision_idle_down asks for it again when the encoder stops).
+            try:
+                out = self.engine.vram(self._poly_startup_reserve())
+                print(f"[strata] images: the expert cache keeps its startup reserve beside the encoder "
+                      f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB)", flush=True)
+            except ValueError as e:
+                print(f"[strata] images: the expert cache kept the encoder's room ({e})", flush=True)
         if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
             # the CPU reader needs no VRAM: the cache takes back what it made room for
             try:
@@ -11265,7 +11275,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         pw_cap = _configured_pool_workers(cfg)
         if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
             vcfg["threads"] = pw_cap
-        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg):
+        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg) and vcfg.get("elastic_poly") is True:
+            # opt-in: since aef131735 the image turn asks strata-poly for its startup reserve plus elastic_mib (not 0),
+            # so the expert cache gives the GPU reader its room and takes it back after elastic_idle_s
+            print(f'[strata] images: "elastic_poly": the GPU encoder starts with the first picture; strata-poly\'s expert '
+                  f'cache keeps {vcfg.get("elastic_mib") or "the default"} MiB free for it while it runs', flush=True)
+        elif vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg):
             # the turns around the encoder ask for a reserve of 0: the whole cache for the Strata project's engine,
             # strata-poly's smallest reserve (256 MiB, under the one it started with)
             print('[strata] the vision section\'s "elastic" does not start a GPU encoder on demand with strata-poly: '
