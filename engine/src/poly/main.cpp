@@ -1653,7 +1653,9 @@ int serve(Session& ss) {
         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
         // that much VRAM to other programs; alone, back to what the engine started with
         if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
-            if (writing()) {
+            // Between batch steps is fine when the cache moves in place (an on-demand picture reader comes while
+            // others write); the full refill would pull the experts out from under the slots.
+            if (writing() && !engine.resizes_in_place()) {
                 std::printf("ERR VRAM: not while batch slots are writing\n");
                 std::fflush(stdout);
                 continue;

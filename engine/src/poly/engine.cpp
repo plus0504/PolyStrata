@@ -3470,6 +3470,15 @@ void Engine::resize_cache(int mib) {
     for (Engine* e = this; e; e = e->next_.get()) e->resize_card_cache(mib);
 }
 
+bool Engine::resizes_in_place() const {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    const char* refill = std::getenv("STRATA_RESIZE_REFILL");
+    return vmm_ && exp_ && !(refill && std::atoi(refill) != 0);
+#endif
+}
+
 void Engine::resize_card_cache(int mib) {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
     // As shrink_cache(): a frozen answer's cache does not change under it (the vram API resizes between

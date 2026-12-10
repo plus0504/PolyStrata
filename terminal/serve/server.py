@@ -6157,7 +6157,7 @@ class Service:
         if self.loaded() and not self._engine_has_vram_command():
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
         if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
-            if getattr(self.engine, "batch", 0):
+            def batch_idle():
                 deadline = time.time() + 30.0
                 while self.live_reqs and time.time() < deadline:
                     if cancel is not None and cancel.is_set():
@@ -6167,7 +6167,15 @@ class Service:
                 base_res = self._engine_reserve()
                 if base_res is None:
                     base_res = self._poly_startup_reserve()
-                out = self.engine.vram(base_res + v.elastic_mib)
+                try:
+                    # an engine that resizes its cache in place takes this between batch steps; an older one refuses
+                    # while slots write, and the reader then waits for them as before
+                    out = self.engine.vram(base_res + v.elastic_mib)
+                except ValueError as e:
+                    if not (getattr(self.engine, "batch", 0) and "batch slots are writing" in str(e)):
+                        raise
+                    batch_idle()
+                    out = self.engine.vram(base_res + v.elastic_mib)
                 self.vision_held = True
                 print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                       f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)

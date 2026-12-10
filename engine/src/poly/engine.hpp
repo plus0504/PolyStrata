@@ -565,6 +565,9 @@ public:
     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
     void resize_cache(int mib);
+    /// resize_card_cache() moves the expert cache by the difference only (VMM): it is shrink_cache() / grow_cache(),
+    /// which cover() and mind_vram() already call between the steps of an answer, so a VRAM command may come then.
+    bool resizes_in_place() const;
     /// Between requests: the cache gives up VRAM when little is free, and takes VRAM that came free (see the
     /// definition for how much stays free).  True when it changed.
     bool mind_vram();
