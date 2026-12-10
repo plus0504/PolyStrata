@@ -11,6 +11,10 @@ namespace strata::poly {
 
 class Glm5Next final : public Engine {
 public:
+    /// GLM-5V pictures: the rows the glm5v tower (mmproj) makes stand where the template writes <|image|>, between
+    /// <|begin_of_image|> and <|end_of_image|>, as llama.cpp's mtmd places them.  The text side has no M-RoPE (rope
+    /// type none), so a picture's rows take positions like text, and they read causally like text.
+    bool sees() const override { return true; }
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;

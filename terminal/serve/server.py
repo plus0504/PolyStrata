@@ -5348,6 +5348,8 @@ class Service:
         # Inkling 2's template writes <|content_image|><|unused_200054|> in a block of its own: the rows take the second's place
         self.image_marks = ("<|image|>", None, ("<|image>", "<image|>")) if self.call_format == "gemma" else \
             ("<|unused_200054|>", "<|content_image|>", None) if self.call_format == "inkling" else \
+            ("<|image|>", "<|begin_of_image|>", None) if self.call_format == "glm" and \
+            "<|begin_of_image|>" in (getattr(self.template, "source", "") or "") else \
             (IMAGE_PAD, VISION_START if VISION_START in getattr(self.template, "source", VISION_START) else None, None)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
