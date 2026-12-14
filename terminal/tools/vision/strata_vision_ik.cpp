@@ -5,8 +5,13 @@
 //                    [--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]
 //
 // The protocol is strata_vision_mtmd.cpp's (the server's Vision class speaks it):
-//   prints "READY <n_embd> ik-mtmd", then per stdin line
+//   prints "READY <n_embd> ik-mtmd video" (capabilities after the name), then per stdin line
 //   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENCV <w> <h> <n_frames> <raw path> <output path>  ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//        a video's sampled frames, already at their canvas size (w, h multiples of 28; the server resizes and pads
+//        them as GLM's video processor does), as n_frames * h * w * 3 bytes of RGB; n_frames is even.  Each pair of
+//        frames is one temporal patch (Conv3d, temporal_patch_size 2) and one record of the output file, in order.
+//        <n_tokens> counts the rows of all records; <nx> <ny> are one record's grid.
 //   QUIT
 // The output file is one record: int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd} then float32 [n_tokens][n_embd].
 // ik_llama's mtmd is older than the mainline one strata_vision_mtmd.cpp is written for: the grid comes from
@@ -20,6 +25,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +53,17 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     return true;
 }
 
+// "ENCV <w> <h> <n_frames> <raw> <output>": paths without spaces (the server names them)
+bool parse_encv(const std::string& line, int& w, int& h, int& nf, std::string& raw, std::string& out) {
+    if (line.rfind("ENCV ", 0) != 0) return false;
+    char a[4096], b[4096];
+    if (line.size() >= sizeof a) return false;
+    if (std::sscanf(line.c_str() + 5, "%d %d %d %4095s %4095s", &w, &h, &nf, a, b) != 5) return false;
+    raw = a;
+    out = b;
+    return w > 0 && h > 0 && nf > 0;
+}
+
 void quiet_log(ggml_log_level level, const char* text, void*) {
     if (level >= GGML_LOG_LEVEL_WARN) std::fputs(text, stderr);
 }
@@ -55,6 +72,38 @@ struct ChunksDel { void operator()(mtmd_input_chunks* c) const { mtmd_input_chun
 struct BitmapDel { void operator()(mtmd_bitmap* b) const { mtmd_bitmap_free(b); } };
 using ChunksPtr = std::unique_ptr<mtmd_input_chunks, ChunksDel>;
 using BitmapPtr = std::unique_ptr<mtmd_bitmap, BitmapDel>;
+
+// Encodes the frame pairs of `raw` into `out` (one SVE1 record a pair).  On success `n`, `nx`, `ny`.
+std::string encode_video(mtmd_context* ctx, int w, int h, int nf, const std::string& raw, const std::string& out,
+                         int n_embd, int& n, int& nx, int& ny) {
+    if (nf % 2) return "a video needs an even number of frames";
+    if (w % 28 || h % 28) return "video frames must be multiples of 28 pixels";
+    const size_t frame = (size_t) w * h * 3;
+    FILE* in = std::fopen(raw.c_str(), "rb");
+    if (!in) return "cannot read the frames " + raw;
+    FILE* f = std::fopen(out.c_str(), "wb");
+    if (!f) { std::fclose(in); return "cannot write " + out; }
+    std::string err;
+    std::vector<unsigned char> buf(2 * frame);
+    nx = w / 28;
+    ny = h / 28;
+    n = 0;
+    for (int p = 0; p < nf / 2 && err.empty(); ++p) {
+        if (std::fread(buf.data(), 1, buf.size(), in) != buf.size()) { err = "the frames file is short"; break; }
+        BitmapPtr b0(mtmd_bitmap_init(w, h, buf.data()));
+        BitmapPtr b1(mtmd_bitmap_init(w, h, buf.data() + frame));
+        const int rows = mtmd_encode_frame_pair(ctx, b0.get(), b1.get());
+        if (rows != nx * ny) { err = "the vision encoder failed on frame pair " + std::to_string(p + 1); break; }
+        const int32_t hdr[5] = {kRecordMagic, rows, nx, ny, n_embd};
+        const size_t vals = (size_t) rows * (size_t) n_embd;
+        if (std::fwrite(hdr, sizeof hdr, 1, f) != 1 ||
+            std::fwrite(mtmd_get_output_embd(ctx), sizeof(float), vals, f) != vals) err = "short write to " + out;
+        n += rows;
+    }
+    std::fclose(in);
+    if (std::fclose(f) != 0 && err.empty()) err = "short write to " + out;
+    return err;
+}
 
 // Tokenizes one picture and runs the encoder on it.  On success `n`, `nx`, `ny` are its rows and grid and
 // mtmd_get_output_embd(ctx) holds the rows; else the error.
@@ -177,6 +226,16 @@ int main(int argc, char** argv) {
             if (!err.empty()) return fail("warm-up " + std::to_string(wh[0]) + "x" + std::to_string(wh[1]) + ": " + err);
             most = std::max(most, n);
         }
+        {   // a video frame pair near the cap, wide (its graph has a second frame input and needs K/V padding)
+            int gw = 1, gh = 1;
+            const int cap = mtmd_get_image_max_tokens(ctx) > 0 ? mtmd_get_image_max_tokens(ctx) : 4096;
+            gh = std::max(1, (int) std::sqrt(cap * 0.6));
+            gw = std::max(1, cap / gh);
+            rgb.assign((size_t) gw * 28 * gh * 28 * 3, 128);
+            BitmapPtr b0(mtmd_bitmap_init(gw * 28, gh * 28, rgb.data()));
+            if (mtmd_encode_frame_pair(ctx, b0.get(), b0.get()) != gw * gh)
+                return fail("warm-up of a video frame pair failed");
+        }
         std::fprintf(stderr, "strata-vision: warmed up at %d image tokens (%zu shapes) in %.1f s\n", most,
                      sizeof shapes / sizeof shapes[0],
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
@@ -185,7 +244,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     dup2(saved_stdout, STDOUT_FILENO);
     close(saved_stdout);
-    std::printf("READY %d ik-mtmd\n", n_embd);
+    std::printf("READY %d ik-mtmd video\n", n_embd);
     std::fflush(stdout);
 
     std::string line;
@@ -193,6 +252,25 @@ int main(int argc, char** argv) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
         std::string img, out;
+        {
+            int w = 0, h = 0, nf = 0, n = 0, nx = 0, ny = 0;
+            std::string raw;
+            if (parse_encv(line, w, h, nf, raw, out)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const std::string err = encode_video(ctx, w, h, nf, raw, out, n_embd, n, nx, ny);
+                if (err.empty())
+                    std::printf("OK %d %d %d %.0f\n", n, nx, ny,
+                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                else std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("ENCV", 0) == 0) {
+                std::printf("ERR expected: ENCV <w> <h> <n_frames> <raw> <output>\n");
+                std::fflush(stdout);
+                continue;
+            }
+        }
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = std::chrono::steady_clock::now();
         BitmapPtr bm(mtmd_helper_bitmap_init_from_file(ctx, img.c_str()));
