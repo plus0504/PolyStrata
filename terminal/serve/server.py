@@ -325,10 +325,11 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
+from serve import glm_video
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
-                            forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, gemma_model_turn, images_of, videos_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
@@ -3428,6 +3429,7 @@ class StrataEngine:
                 self.progress_ms, self.reused = 0, 0
 
 
+VIDEO_URL_MAX = 512 << 20       # a video URL (GLM-5.3 Flash video input) is read up to this
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -3478,6 +3480,7 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         args = self.reader_args(cfg)
         self.max_size = self.max_size_of(cfg.get("max_size"))   # opt-in: pictures larger than this box are scaled down
+        self.video_cfg = {k: cfg[k] for k in ("video_fps", "video_max_frames", "video_max_tokens") if k in cfg}
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
@@ -3807,19 +3810,21 @@ class Vision:
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
-    def download(url: str) -> bytes:
-        """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
+    def download(url: str, limit: int | None = None) -> bytes:
+        """An image (or video) URL's bytes, at most `limit` of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
-        too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
+        kind = "image" if limit is None else "video"
+        limit = IMAGE_URL_MAX if limit is None else limit
+        too_big = f"the {kind} URL's file is over {limit >> 20} MiB"
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
-                if size.isdigit() and int(size) > IMAGE_URL_MAX:
+                if size.isdigit() and int(size) > limit:
                     raise ValueError(too_big)
-                data = r.read(IMAGE_URL_MAX + 1)
+                data = r.read(limit + 1)
         except (OSError, HTTPException) as e:
             raise ValueError(f"the image URL could not be read: {e}") from None
-        if len(data) > IMAGE_URL_MAX:
+        if len(data) > limit:
             raise ValueError(too_big)
         return data
 
@@ -4124,6 +4129,90 @@ class Vision:
                     else:
                         evicted_obj.unlink(missing_ok=True)
             return self.cache[key]
+
+    def video_settings(self) -> dict:
+        """The vision section's video keys (GLM-5.3 Flash): fps, frames and image tokens of one video."""
+        cfg = getattr(self, "video_cfg", None) or {}
+        return {"fps": float(cfg.get("video_fps") or glm_video.DEFAULT_FPS),
+                "max_frames": int(cfg.get("video_max_frames") or glm_video.DEFAULT_MAX_FRAMES),
+                "max_tokens": int(cfg.get("video_max_tokens") or glm_video.DEFAULT_MAX_TOKENS)}
+
+    def video_key(self, data: bytes, item: dict) -> tuple[str, dict]:
+        """(cache key, sampling) of a video item: its bytes and the sampling it is read with."""
+        opts = self.video_settings()
+        for k, cast in (("fps", float), ("max_frames", int)):
+            if item.get(k) is not None:
+                try:
+                    opts[k] = cast(item[k])
+                except (TypeError, ValueError):
+                    raise ValueError(f"a video's {k} must be a number") from None
+        if not 0 < opts["fps"] <= 30:
+            raise ValueError("a video's fps must be above 0 and at most 30")
+        opts["max_frames"] = max(2, min(opts["max_frames"], 2048))
+        h = hashlib.sha256(data)
+        h.update(json.dumps(opts, sort_keys=True).encode())
+        h.update(str(self.max_tokens).encode())
+        return "v" + h.hexdigest()[:31], opts
+
+    def video_cached(self, data: bytes, item: dict) -> bool:
+        key, _ = self.video_key(data, item)
+        return key in self.cache and key in getattr(self, "video_meta", {})
+
+    def encode_video(self, data: bytes, item: dict, keep=()) -> tuple[Path, int, list[float], int, list[str]]:
+        """A video's frame pairs through the reader's ENCV (strata-vision-ik) -> (embeddings file with one record a
+        pair, all rows, each pair's timestamp, rows a pair, each pair's 16-hex key).  Cached like pictures."""
+        key, opts = self.video_key(data, item)
+        if not hasattr(self, "video_meta"):
+            self.video_meta = {}
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()
+            if key in self.cache and key in self.video_meta:
+                self.cache[key] = self.cache.pop(key)
+                return (*self.cache[key], *self.video_meta[key])
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the picture reader is not running")
+            if "video" not in self.caps:
+                raise ValueError("this picture reader cannot read videos (GLM-5.3 Flash's strata-vision-ik reads them)")
+            frames = glm_video.prepare(data, fps=opts["fps"], max_frames=opts["max_frames"],
+                                       max_tokens=opts["max_tokens"], max_pair_tokens=self.max_tokens or None)
+            raw, out = self.dir / f"{key}.vraw", self.dir / f"{key}.sve"
+            raw.write_bytes(frames.raw)
+            try:
+                self.proc.stdin.write(f"ENCV {frames.width} {frames.height} {frames.n_frames} {raw.name} {out.name}\n")
+                self.proc.stdin.flush()
+                try:
+                    line = self._readline(max(VISION_ENCODE_S, 2.0 * frames.n_frames), "the video could not be read").strip()
+                except RuntimeError as e:
+                    self.stopped = True
+                    raise ValueError(str(e)) from None
+            finally:
+                raw.unlink(missing_ok=True)
+            if not line.startswith("OK"):
+                raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                    "the vision encoder stopped"))
+            rows = int(line.split()[1])
+            per = frames.rows_per_pair
+            if rows != per * len(frames.timestamps):
+                raise ValueError(f"the video encoder wrote {rows} rows for {len(frames.timestamps)} frame pairs of {per}")
+            pair_keys = [hashlib.sha256(f"{key}:{j}".encode()).hexdigest()[:16] for j in range(len(frames.timestamps))]
+            print(f"[strata] video: {frames.n_frames} frames ({len(frames.timestamps)} pairs) at {frames.width}x{frames.height}, "
+                  f"{rows} image tokens, encoded in {line.split()[4]} ms", flush=True)
+            self.cache[key] = (out, rows)
+            self.video_meta[key] = (frames.timestamps, per, pair_keys)
+            held = {str(p) for p in keep} | {str(out)}
+            for old in list(self.cache):
+                if len(self.cache) <= 64:
+                    break
+                cand = self.cache[old][0]
+                if str(cand) not in held:
+                    evicted = self.cache.pop(old)[0]
+                    self.video_meta.pop(old, None)
+                    if isinstance(evicted, VisionShmEntry):
+                        evicted.mark_evicted()
+                    else:
+                        evicted.unlink(missing_ok=True)
+            return (*self.cache[key], *self.video_meta[key])
 
     def warn_if_over_limit(self, tokens: int) -> None:
         """I7: one picture that became more than 4 times the limit is logged with the numbers, so the next report has them (the reader's own
@@ -7314,7 +7403,9 @@ class Service:
                 ids = ids[:-len(self.text_open_ids)]
             ids = ids + self.tok.encode(force, parse_special=True)
         images = images_of(messages)
-        if self.truncate_middle and not images:
+        videos = videos_of(messages)                  # GLM-5.3 Flash: frame pairs read like pictures (serve/glm_video.py)
+        media_keys = None
+        if self.truncate_middle and not images and not videos:
             ids = self.truncate_prompt_middle(ids, max_new)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -7327,12 +7418,15 @@ class Service:
             self.embeddings.hy4 = hy4_kind.write_images(
                 images, lambda s: fetched[s] if s in fetched else Vision.load(s), Vision.normalize, cancel)
             images = []
-        if images:
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
-                raise ValueError("offline mode cannot download an image URL; send a data: image instead")
+        if videos and not (self.call_format == "glm" and self.image_marks[1] == "<|begin_of_image|>"):
+            raise ValueError("this model does not read videos (GLM-5.3 Flash does)")
+        if images or videos:
+            if self.offline and any(src.startswith(("http://", "https://"))
+                                    for src in images + [v.get("source") or "" for v in videos]):
+                raise ValueError("offline mode cannot download an image or video URL; send a data: URL instead")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
-                                 "'vision'), so it cannot read images")
+                                 "'vision'), so it cannot read images" + (" or videos" if videos else ""))
             mark, before, around = self.image_marks
 
             def one(text):
@@ -7347,18 +7441,37 @@ class Service:
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
-        if images:                                      # (pad and start are the model's own marks, from image_marks above)
+
+            def fetch_video(item):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                src = item.get("source") or ""
+                if src.startswith(("http://", "https://")):
+                    return Vision.download(src, VIDEO_URL_MAX)
+                try:
+                    return Vision.load(src)
+                except ValueError as e:
+                    raise ValueError(str(e).replace("an image", "a video").replace("the image", "the video")) from None
+            video_data = [fetch_video(v) for v in videos]
+        if images or videos:                            # (pad and start are the model's own marks, from image_marks above)
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
             self.warm_stop.set()
             with self._turn(cancel):
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                if not ((not images or (hasattr(self.vision, "all_cached") and self.vision.all_cached(images))) and
+                        all(self.vision.video_cached(d, v) for d, v in zip(video_data, videos))):
                     self._vision_up(cancel)
                 try:
                     encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                               else [self.vision.encode(src) for src in images]) if images else []
+                    vencoded = []
+                    for d, v in zip(video_data, videos):
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        vencoded.append(self.vision.encode_video(d, v, keep=[p for p, _ in encoded] +
+                                                                 [e[0] for e in vencoded]))
                 finally:
                     self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -7369,7 +7482,26 @@ class Service:
             literal = self.tok.encode(mark, parse_special=False)
             begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
             out, k = [], 0
+            # a video: <|begin_of_video|><|video|><|end_of_video|> from the template; <|video|> becomes its frame pairs,
+            # each <|begin_of_image|> rows <|end_of_image|> "<t> seconds" (vLLM's GLM-5.3 placeholder)
+            kv, ordered, okeys = 0, [], []
+            vstart, vtok = (one("<|begin_of_video|>"), one("<|video|>")) if videos else (None, None)
             for j, t in enumerate(ids):
+                if videos and t == vtok and j > 0 and ids[j - 1] == vstart:
+                    if kv == len(vencoded):
+                        raise ValueError("the prompt and its videos do not match")
+                    vpath, vrows, stamps, per, pkeys = vencoded[kv]
+                    for ts in stamps:
+                        out += [start, *[pad] * per, one("<|end_of_image|>")]
+                        out += self.tok.encode(glm_video.stamp_text(ts), parse_special=False)
+                    ordered.append((vpath, vrows))
+                    okeys.append(pkeys)
+                    kv += 1
+                    continue
+                if t == pad and k < len(encoded) and (start is None or j > 0 and ids[j - 1] == start):
+                    ordered.append(encoded[k])
+                    okeys.append([Path(encoded[k][0]).stem[:16]] if not isinstance(encoded[k][0], VisionShmEntry)
+                                 else [encoded[k][0].key16])
                 if t == pad and (k < len(encoded) if start is None else j > 0 and ids[j - 1] == start):
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
@@ -7382,7 +7514,12 @@ class Service:
                     out.append(t)
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
+            if kv != len(vencoded):
+                raise ValueError("the prompt and its videos do not match")
             ids = out
+            if videos:                                  # the embeddings file in prompt order, one key a record
+                encoded = ordered
+                media_keys = [key for keys in okeys for key in keys]
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -7400,7 +7537,7 @@ class Service:
             explicit_zero = (limit_new == 0) or (limit_new is None and limit_old == 0)
             pin_prefill_only = (pin_spec["prefill_only"] is True) or (pin_spec["prefill_only"] is None and explicit_zero)
             prefix_ids = self.resolve_pin_prefix(messages, tools, kwargs, ids, anchor=pin_spec["anchor"],
-                                                 has_images=bool(images))
+                                                 has_images=bool(images or videos))
             req["_strata_pin_resolved"] = {**pin_spec, "prefill_only": pin_prefill_only, "prefix_ids": prefix_ids}
             if pin_prefill_only:
                 if len(prefix_ids) > ctx:
@@ -7443,7 +7580,7 @@ class Service:
             print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
             max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-        if images:
+        if images or videos:
             engine_shm = bool((getattr(self.engine, "info", None) or {}).get("vision_shm")) and shm_enabled()
             all_shm = all(isinstance(p, VisionShmEntry) for p, _ in encoded)
             if engine_shm and all_shm:
@@ -7462,13 +7599,14 @@ class Service:
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [p.key16 if isinstance(p, VisionShmEntry) else Path(p).stem[:16] for p, _ in encoded]
+                self.embeddings.keys = media_keys or [p.key16 if isinstance(p, VisionShmEntry) else Path(p).stem[:16]
+                                                      for p, _ in encoded]
                 if any(isinstance(p, VisionShmEntry) for p, _ in encoded):
                     write_mixed_temporary(combined, [p for p, _ in encoded])
                 else:
                     write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
-            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images or videos))
         return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -10255,7 +10393,8 @@ def make_handler(svc: Service):
             and http(s) images are the page's own to send; files come from PolyStrata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+                                              for src in images_of(messages) +
+                                              [v.get("source") or "" for v in videos_of(messages)]):
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
                                  "image: send it as a data: URL (or add the page's origin to the config's "
                                  "trusted_origins)")

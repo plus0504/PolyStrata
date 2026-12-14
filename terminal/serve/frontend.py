@@ -225,6 +225,10 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+# A video (GLM-5.3 Flash: the server samples its frames, serve/glm_video.py): OpenAI-style {"type": "video_url",
+# "video_url": {"url": ...}} as vLLM takes it; optional "fps" and "max_frames" on the part (or inside video_url).
+VIDEO_PARTS = ("video_url",)
+MEDIA_PARTS = IMAGE_PARTS + VIDEO_PARTS
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
@@ -310,7 +314,7 @@ def budget_effort(tokens) -> dict:
 
 
 def _has_image(content) -> bool:
-    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content)
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in MEDIA_PARTS for p in content)
 
 
 def _image_source(part: dict) -> str:
@@ -329,6 +333,20 @@ def _image_source(part: dict) -> str:
     return url or ""
 
 
+def _video_item(part: dict) -> dict:
+    """A video_url part -> the template's video item: its source, and the sampling the client asked for."""
+    url = part.get("video_url")
+    opts = url if isinstance(url, dict) else {}
+    if isinstance(url, dict):
+        url = url.get("url")
+    item = {"type": "video", "source": url or ""}
+    for key in ("fps", "max_frames"):
+        value = part.get(key, opts.get(key))
+        if value is not None:
+            item[key] = value
+    return item
+
+
 def _parts_of(content):
     """Message content for the template: a string when there is no image (unchanged behaviour), otherwise the
     template's list form - text items and image items, in order - whose image items carry their source."""
@@ -340,6 +358,8 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
+        elif part.get("type") in VIDEO_PARTS:
+            items.append(_video_item(part))
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
@@ -392,6 +412,13 @@ def images_of(messages: list[dict]) -> list[str]:
     <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
+
+
+def videos_of(messages: list[dict]) -> list[dict]:
+    """The video items of the rendered conversation, in prompt order (the template renders one
+    <|begin_of_video|><|video|><|end_of_video|> per video item)."""
+    return [item for m in messages if isinstance(m.get("content"), list)
+            for item in m["content"] if item.get("type") == "video"]
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
@@ -861,7 +888,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+                               TEXT_PARTS + MEDIA_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
