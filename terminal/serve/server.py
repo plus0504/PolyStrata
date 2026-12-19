@@ -3430,6 +3430,7 @@ class StrataEngine:
 
 
 VIDEO_URL_MAX = 512 << 20       # a video URL (GLM-5.3 Flash video input) is read up to this
+LATE_HOLD_MAX = 16000           # GLM after a wrap-up: the most answer text held while waiting for its own </think>
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -8082,10 +8083,18 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        # the answer's own loop: a short cycle of several tokens (GLM 5.3 Flash: 「ビリ」 again and again) that #606's
+        # one-token run never sees; its last LOOP_TAIL_CHARS are checked for a period, as the reasoning's are (#1753)
+        answer_tail, next_tail_check, tail_period = "", 0, 0
         # after a budget wrap-up the answer may echo the wrap-up itself, again and again until max_tokens (GLM 5.3
         # Flash): an echo of its sentence or of the closing tag in the answer ends the reply there
         wrapped, echo_text = False, ""
         wrap_echoes = (REASONING_WRAP_UP.strip().partition("\n")[0], getattr(parser, "think_end", None) or "</think>")
+        # GLM 5.3 Flash often goes on thinking after the wrap-up and closes that with a </think> of its own before it
+        # answers or calls a tool.  `late` holds the answer's text after a wrap-up until that tag: the text before it
+        # goes out as reasoning and the answer goes on (ending the reply there left agents with no call).  None: not
+        # holding.
+        late, late_lead = None, False                   # late_lead: the newlines after that tag are dropped
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8295,21 +8304,64 @@ class Service:
                                 if now_pc - last_print_pc >= 1.0:
                                     last_print = self._progress(last_print, st=st)
                                     last_print_pc = now_pc
-                                echoed = False
+                                echoed, sent = False, False
                                 for ev in evs:
+                                    if ev.kind == "content":
+                                        answer_tail = (answer_tail + (ev.text or ""))[-LOOP_TAIL_CHARS:]
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
+                                    if late is not None:
+                                        # GLM after a wrap-up: the answer is held until the model's own </think>
+                                        # (what came before it was more thinking) or a call, or LATE_HOLD_MAX
+                                        if ev.kind != "content":
+                                            if late:
+                                                yield "event", Event("content", late)
+                                            late = None
+                                        else:
+                                            late += ev.text or ""
+                                            k = late.find(wrap_echoes[1])
+                                            if k < 0 and len(late) < LATE_HOLD_MAX:
+                                                continue
+                                            if k < 0:
+                                                ev, late = Event("content", late), None
+                                            else:
+                                                head, rest = late[:k], late[k + len(wrap_echoes[1]):].lstrip("\n")
+                                                late, late_lead = None, not rest
+                                                print(f"[strata] the model closed its thinking itself after the "
+                                                      f"wrap-up ({len(head)} more characters of thinking)", flush=True)
+                                                if head.strip():
+                                                    yield "event", Event("reasoning", head)
+                                                    sent = True
+                                                if not rest:
+                                                    continue
+                                                ev = Event("content", rest)
+                                    elif late_lead:
+                                        if ev.kind == "content":
+                                            text = (ev.text or "").lstrip("\n")
+                                            if not text:
+                                                continue
+                                            ev = Event("content", text)
+                                        late_lead = False
                                     if wrapped and ev.kind == "content":
                                         echo_text = (echo_text + (ev.text or ""))[-512:]
                                         echoed = echoed or any(e and e in echo_text for e in wrap_echoes)
                                     yield "event", ev
+                                    sent = True
                                 if echoed:
                                     print("[strata] the answer repeated the thinking wrap-up: ended here", flush=True)
                                     finish = "stop"
                                     break
-                                if evs:
+                                if (self.repeat_stop_tokens and n >= next_tail_check
+                                        and len(answer_tail) == LOOP_TAIL_CHARS):
+                                    next_tail_check = n + 64
+                                    tail_period = next((p for p in range(1, LOOP_TAIL_PERIOD + 1)
+                                                        if answer_tail[p:] == answer_tail[:-p]), 0)
+                                    if tail_period:
+                                        repeated = True     # a degenerate answer, as #606's one-token run
+                                        break
+                                if sent:
                                     last_out = now_pc
                                 elif now_pc - last_out >= KEEPALIVE_S:
                                     last_out = now_pc
@@ -8453,6 +8505,9 @@ class Service:
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
                             # markup that is no call (held back, not sent), it is written again once
+                            if late:
+                                yield "event", Event("content", late)
+                            late = None
                             for ev in cut(parser.finish("stop")):
                                 yield "event", ev
                             parser_done = True
@@ -8504,6 +8559,8 @@ class Service:
                         if wrap:
                             budget = st["thinking_budget"] = None
                             wrapped = True
+                            if self.call_format == "glm" and late is None:
+                                late = ""
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
@@ -8542,6 +8599,10 @@ class Service:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif repeated and tail_period:
+                        print(f"[strata] the answer repeated {answer_tail[-tail_period:]!r} for its last "
+                              f"{LOOP_TAIL_CHARS} characters: ended as \"length\" (repeat_stop_tokens in "
+                              "strata-<model>.json; 0 turns this off)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -8677,6 +8738,8 @@ class Service:
                     emb.release()
                 else:
                     Path(emb).unlink(missing_ok=True)
+        if late:                                    # no </think> of its own came: the held text was the answer
+            yield "event", Event("content", late)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 yield "event", ev
