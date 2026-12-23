@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from serve.server import REASONING_WRAP_UP, serve
+from serve.server import LATE_FORCE_TEXT, REASONING_WRAP_UP, serve
 from serve.test_family_parsers import service
 from serve.test_server import ThinkingEngine
 
@@ -22,14 +22,19 @@ TOOL = {"type": "function", "function": {"name": "read", "description": "read a 
 
 
 class AfterWrapEngine(ThinkingEngine):
-    """GLM: thinks THOUGHT; after the wrap-up (a prompt whose end has the wrap-up sentence) writes AFTER."""
+    """GLM: thinks THOUGHT; after the wrap-up (a prompt whose end has the wrap-up sentence) writes AFTER, and after
+    the server's own close (LATE_FORCE_TEXT) FORCED."""
     AFTER = LATE + "</think>\n\n" + ThinkingEngine.ANSWER
+    FORCED = ThinkingEngine.ANSWER
     END = "<|endoftext|>"
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.prompts.append(list(ids))
-        done = SENTENCE in self.tok.decode(ids[-200:])
-        text = self.AFTER if done else self.THOUGHT + "</think>" + self.ANSWER
+        end = self.tok.decode(ids[-200:])
+        if LATE_FORCE_TEXT.strip().partition("\n")[0] in end:
+            text = self.FORCED
+        else:
+            text = self.AFTER if SENTENCE in end else self.THOUGHT + "</think>" + self.ANSWER
         for t in (self.tok.encode(text) + self.tok.encode(self.END, parse_special=True))[:max_new]:
             if cancel.is_set():
                 return
@@ -120,6 +125,100 @@ class LateClose(unittest.TestCase):
         text = "".join(e["delta"].get("text", "") for e in evs if e["type"] == "content_block_delta")
         self.assertTrue(thinking.endswith(LATE), thinking)
         self.assertEqual(text, ThinkingEngine.ANSWER)
+
+
+CIRCLES = ["Hmm, wait, actually, I think I see the label at (128,192)? Hmm, no. Looking at the image, it appears to be X? Hmm, hmm.\n",
+           "Hmm, actually, I think it might be X? Hmm, hmm. OK, decision: X? Actually, looking at the image, I think it is X?\n",
+           "Hmm, hold on, actually, I think I see X? Hmm, no, wait. Looking at the image, the text at (128,192) reads X? Hmm.\n"]
+
+
+class LateLoop(LateClose):
+    """After a wrap-up GLM went on thinking in circles in the answer, with no </think>, to max_tokens (11,205 tokens of
+    "Hmm, actually, I think it's 「ギリギリ…」?" on a picture): the held text is checked as the thinking is."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine.max_context = 200000
+
+    def test_circles_after_the_wrap_up_go_out_as_reasoning_and_it_answers(self):
+        self.engine.AFTER = "".join(CIRCLES[i % 3] for i in range(600))          # ~66,000 characters, no </think>
+        code, b = self.openai(max_tokens=100000)
+        self.assertEqual(code, 200, b)
+        msg, c = b["choices"][0]["message"], b["choices"][0]
+        self.assertEqual(c["finish_reason"], "stop")         # "length" made opencode continue into the loop
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)   # the server closed the thinking once for it
+        self.assertIn("Looking at the image", msg["reasoning_content"])
+        self.assertLess(b["usage"]["completion_tokens"], 20000)
+
+    def test_a_long_answer_that_does_not_circle_is_sent_whole(self):
+        self.engine.AFTER = "".join(f"Step {i}: multiply {i} by {i + 7} to get {i * (i + 7)}, then add {i % 13}.\n"
+                                    for i in range(420))                           # ~25,000 characters, over LATE_HOLD_MAX
+        code, b = self.openai(max_tokens=100000)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(b["choices"][0]["message"]["content"], self.engine.AFTER)
+
+    def test_thinking_on_in_new_words_is_closed_once_and_answered(self):
+        """The manga pages (2026-12-19): after the wrap-up GLM thought on in new words each time ("Actually, let me
+        reconsider...", "Hmm!! Wait. What if...") with no </think>: the coverage never saw a loop, the hold went out
+        as the answer at LATE_HOLD_MAX and the reply ran to "length"."""
+        self.engine.AFTER = "".join(f"Hmm, wait, panel {i} might read {i * 7} or {i * 13}; actually let me look at "
+                                    f"stroke {i % 9} again before line {i + 3}.\n" for i in range(800))
+        code, b = self.openai(max_tokens=100000)
+        self.assertEqual(code, 200, b)
+        msg, c = b["choices"][0]["message"], b["choices"][0]
+        self.assertEqual(c["finish_reason"], "stop")
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertIn("panel 3 might read 21", msg["reasoning_content"])
+        self.assertNotIn("</think>", msg["content"] + msg["reasoning_content"])
+        self.assertLess(b["usage"]["completion_tokens"], 20000)
+
+    def test_thinking_on_after_the_close_too_ends_with_the_notice(self):
+        self.engine.AFTER = self.engine.FORCED = "".join(CIRCLES[i % 3] for i in range(600))
+        code, b = self.openai(max_tokens=100000)
+        self.assertEqual(code, 200, b)
+        msg, c = b["choices"][0]["message"], b["choices"][0]
+        self.assertEqual(c["finish_reason"], "stop")
+        self.assertTrue(msg["content"].startswith("[PolyStrata: the model kept going in circles"), msg["content"])
+        self.assertLess(b["usage"]["completion_tokens"], 40000)
+
+    def thinking_on(self, word):
+        return "".join(f"Hmm, wait, {word} {i} might read {i * 7} or {i * 13}; actually let me look at stroke "
+                       f"{i % 9} again before line {i + 3}.\n" for i in range(800))
+
+    def test_thinking_on_in_new_words_after_the_close_too_ends_with_the_notice(self):
+        """The same pages after the first fix: the server's close was not heeded either (3 of 4 replies)."""
+        self.engine.AFTER, self.engine.FORCED = self.thinking_on("panel"), self.thinking_on("bubble")
+        code, b = self.openai(max_tokens=100000)
+        self.assertEqual(code, 200, b)
+        msg, c = b["choices"][0]["message"], b["choices"][0]
+        self.assertEqual(c["finish_reason"], "stop")
+        self.assertTrue(msg["content"].startswith("[PolyStrata: the model kept going in circles"), msg["content"])
+        self.assertIn("panel 3 might", msg["reasoning_content"])
+        self.assertIn("bubble 3 might", msg["reasoning_content"])
+        self.assertLess(b["usage"]["completion_tokens"], 8000)
+
+    def test_max_tokens_while_thinking_on_after_the_close_ends_with_the_notice(self):
+        self.engine.AFTER, self.engine.FORCED = self.thinking_on("panel"), self.thinking_on("bubble")
+        code, b = self.openai(max_tokens=3000)
+        msg, c = b["choices"][0]["message"], b["choices"][0]
+        self.assertEqual(c["finish_reason"], "stop")          # not "length": opencode would continue into it
+        self.assertTrue(msg["content"].startswith("[PolyStrata: the model kept going in circles"), msg["content"])
+        self.assertIn("bubble 3 might", msg["reasoning_content"])
+
+    def test_an_answer_after_the_close_that_reaches_max_tokens_is_still_the_answer(self):
+        self.engine.AFTER = self.thinking_on("panel")
+        self.engine.FORCED = "".join(f"Step {i}: multiply {i} by {i + 7}.\n" for i in range(800))
+        code, b = self.openai(max_tokens=3000)
+        msg, c = b["choices"][0]["message"], b["choices"][0]
+        self.assertEqual(c["finish_reason"], "length")
+        self.assertTrue(msg["content"].startswith("Step 0: multiply 0 by 7."), msg["content"][:80])
+
+    test_the_late_thinking_is_reasoning_and_the_answer_goes_on = None
+    test_a_tool_call_after_the_late_close_is_made = None
+    test_an_answer_without_a_late_close_is_unchanged = None
+    test_a_repeated_wrap_up_still_ends_the_reply = None
+    test_a_second_close_after_the_late_one_ends_the_reply = None
+    test_anthropic_stream_sends_thinking_before_the_text = None
 
 
 class OtherModelsAsBefore(LateClose):

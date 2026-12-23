@@ -1,5 +1,5 @@
-"""An answer stuck in a short cycle of several tokens (GLM 5.3 Flash: 「ビリ」「ビリ」... to max_tokens) ends early as "length",
-like #606's one-token run; a long answer that only repeats a little goes on.
+"""An answer stuck in a short cycle of several tokens (GLM 5.3 Flash: 「ビリ」「ビリ」... to max_tokens) ends early as "stop" with
+a notice ("length" made agents ask for more of it); a long answer that only repeats a little goes on.
 
     python -m unittest serve.test_answer_loop
 """
@@ -42,7 +42,8 @@ class AnswerLoop(unittest.TestCase):
     def test_a_cycle_of_several_tokens_ends_the_answer(self):
         self.engine.ANSWER = "答えは：" + "「ビリ」" * 5000        # 12 bytes (tokens here) a cycle, 60,000 in all
         b = self.chat()
-        self.assertEqual(b["choices"][0]["finish_reason"], "length")
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertTrue(b["choices"][0]["message"]["content"].endswith("and was stopped.]"))
         self.assertLess(b["usage"]["completion_tokens"], 3 * LOOP_TAIL_CHARS + 200)
         self.assertTrue(b["choices"][0]["message"]["content"].startswith("答えは：「ビリ」"))
 

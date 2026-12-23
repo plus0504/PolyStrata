@@ -3431,6 +3431,18 @@ class StrataEngine:
 
 VIDEO_URL_MAX = 512 << 20       # a video URL (GLM-5.3 Flash video input) is read up to this
 LATE_HOLD_MAX = 16000           # GLM after a wrap-up: the most answer text held while waiting for its own </think>
+LATE_FORCE_TOKENS = 2048        # ... and the most tokens of it before the server closes that thinking itself, once
+LATE_FORCE_TEXT = "\n\nThat is enough thinking; here is my answer.\n</think>\n\n"
+# ... when it reads as thinking: these words per 1000 characters.  Measured on 2026-12-19: GLM 5.3 Flash's thinking
+# that ran on into the answer after a wrap-up 1.6-7.0 (8 manga-page replies), PolyStrata's own docs/*.md and
+# README*.md 0-0.06 (80 files), so a long answer written straight after the wrap-up goes out as before
+THINKING_WORDS = re.compile(r"\b(?:Hmm+|Wait|Actually|Let me|Alternatively|Maybe|Or maybe|I think|Hold on|OK so|Okay so)\b")
+THINKING_DENSITY = 0.5
+
+
+def reads_as_thinking(text: str) -> bool:
+    """GLM's thinking in English, by its words (THINKING_WORDS): at least THINKING_DENSITY per 1000 characters."""
+    return len(THINKING_WORDS.findall(text)) * 1000 >= THINKING_DENSITY * max(1, len(text))
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -5402,7 +5414,7 @@ class Service:
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
         self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
-                        else "qwen4" if self.qwen4 else None)
+                        else "qwen4" if self.qwen4 else "glm" if self.call_format == "glm" else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
         # look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
@@ -8047,7 +8059,7 @@ class Service:
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
         # family keeps sending the text as it is)
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4", "glm")
                                    and self.parser_cls is OutputParser))
         parser_done, markup_retried = False, None
 
@@ -8095,6 +8107,17 @@ class Service:
         # goes out as reasoning and the answer goes on (ending the reply there left agents with no call).  None: not
         # holding.
         late, late_lead = None, False                   # late_lead: the newlines after that tag are dropped
+        # ... and a held text that repeats passages as the thinking did (LOOP_COVERAGE) is the same loop going on
+        # after the wrap-up: it ends the reply ("length") and goes out as reasoning
+        late_looped, next_late_check = False, 0
+        # ... and one that goes on LATE_FORCE_TOKENS with neither (more thinking in new words each time, which the
+        # coverage does not see) is closed by the server once: the held text goes out as reasoning, LATE_FORCE_TEXT
+        # follows in the prompt and the model answers.  Before this the hold went out as the answer at LATE_HOLD_MAX
+        # and the reply ran on to "length".
+        late_n0, late_forced, late_force, next_force_check = 0, False, False, 0
+        # these two loops end as "stop" with loop_notice as the answer's last line: "length" made agents (opencode)
+        # ask the model to continue, twice, into the same loop, and then fail with "still truncated"
+        loop_notice = None
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8322,8 +8345,13 @@ class Service:
                                         else:
                                             late += ev.text or ""
                                             k = late.find(wrap_echoes[1])
-                                            if k < 0 and len(late) < LATE_HOLD_MAX:
+                                            if k < 0 and (len(late) < LATE_HOLD_MAX or late_looped):
                                                 continue
+                                            if k < 0 and self.repeat_stop_tokens:
+                                                c = reasoning_repeat_coverage(late)
+                                                if c >= LOOP_COVERAGE:
+                                                    late_looped, repeat_coverage = True, c
+                                                    continue
                                             if k < 0:
                                                 ev, late = Event("content", late), None
                                             else:
@@ -8353,6 +8381,25 @@ class Service:
                                     print("[strata] the answer repeated the thinking wrap-up: ended here", flush=True)
                                     finish = "stop"
                                     break
+                                if late and not late_looped and self.repeat_stop_tokens and n >= next_late_check:
+                                    next_late_check = n + LOOP_CHECK_EVERY
+                                    c = reasoning_repeat_coverage(late)
+                                    if c >= LOOP_COVERAGE:
+                                        late_looped, repeat_coverage = True, c
+                                if late_looped:
+                                    looped = True
+                                    break
+                                if (late and n - late_n0 >= LATE_FORCE_TOKENS
+                                        and n >= next_force_check and not detok.pending() and not any(
+                                            late.endswith(wrap_echoes[1][:i]) for i in range(1, len(wrap_echoes[1])))):
+                                    next_force_check = n + 256
+                                    if reads_as_thinking(late):
+                                        if late_forced:     # it thought on after the server's close too: end here
+                                            late_looped, repeat_coverage = True, reasoning_repeat_coverage(late)
+                                            looped = True
+                                            break
+                                        late_force = True
+                                        break
                                 if (self.repeat_stop_tokens and n >= next_tail_check
                                         and len(answer_tail) == LOOP_TAIL_CHARS):
                                     next_tail_check = n + 64
@@ -8369,7 +8416,7 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                if (self.reasoning_loop_recovery and recovery_count < 2 and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
@@ -8378,10 +8425,22 @@ class Service:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
-                                        if not emb:              # "recover": not for a request with pictures
+                                        if not emb and not recovery_count:   # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                            if recover_prompt is None and self.call_format == "glm":
+                                                # GLM's prompt has no effort sentence to lower: go on from what was
+                                                # written with the raised temperature and presence penalty alone
+                                                recover_prompt = list(ids) + list(raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                        if self.call_format == "glm" and parser.clean:
+                                            # still looping after that (or a request with pictures): end the
+                                            # thinking now with the budget's wrap-up rather than at the budget
+                                            recovery_count = 2
+                                            print(f"[strata] the thinking still repeats at {n} tokens "
+                                                  f"(coverage={repeat_coverage:.3f}): wrapping it up now", flush=True)
+                                            wrap = True
+                                            break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
@@ -8449,8 +8508,23 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if late_force and late and not cancel.is_set():
+                            late_force = False
+                            extra = self.tok.encode(LATE_FORCE_TEXT, parse_special=True)
+                            if max_new - n - len(extra) >= 1:
+                                print(f"[strata] after the wrap-up the model thought on for {n - late_n0} tokens "
+                                      f"({len(late)} characters) with no </think>: sent as reasoning, closing the "
+                                      "thinking for it once", flush=True)
+                                yield "event", Event("reasoning", late)
+                                n += len(extra)
+                                raw_ids.extend(extra)
+                                prompt = prompt + seg + extra
+                                late, late_n0, late_forced, late_lead = "", n, True, True
+                                finish = "length"
+                                continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
+                            reasoning_text = ""          # the loop just broken is not counted against what follows
                             # Only the two settings that keep the same words coming are raised (temperature to at
                             # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
                             # touched, and its own request dict is copied, not changed.
@@ -8560,7 +8634,7 @@ class Service:
                             budget = st["thinking_budget"] = None
                             wrapped = True
                             if self.call_format == "glm" and late is None:
-                                late = ""
+                                late, late_n0 = "", n
                             if self.call_format == "inkling":
                                 # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
@@ -8595,13 +8669,24 @@ class Service:
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"
+                    elif looped and late_looped:
+                        finish = "stop"
+                        loop_notice = ("[PolyStrata: the model kept going in circles in its thinking and was stopped. "
+                                       "Ask again more narrowly, or for a picture, crop and enlarge the part to read.]")
+                        print(f"[strata] after the wrap-up the model went on thinking in circles (coverage="
+                              f"{repeat_coverage:.3f}, {len(late or '')} characters held): ended as \"stop\" with a "
+                              "notice, the held text sent as reasoning (repeat_stop_tokens: 0 turns this off)",
+                              flush=True)
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
                     elif repeated and tail_period:
+                        finish = "stop"
+                        loop_notice = ("\n\n[PolyStrata: the answer kept repeating the same few characters and was "
+                                       "stopped.]")
                         print(f"[strata] the answer repeated {answer_tail[-tail_period:]!r} for its last "
-                              f"{LOOP_TAIL_CHARS} characters: ended as \"length\" (repeat_stop_tokens in "
+                              f"{LOOP_TAIL_CHARS} characters: ended as \"stop\" with a notice (repeat_stop_tokens in "
                               "strata-<model>.json; 0 turns this off)", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
@@ -8738,8 +8823,19 @@ class Service:
                     emb.release()
                 else:
                     Path(emb).unlink(missing_ok=True)
+        if late and late_forced and not late_looped and finish == "length" and reads_as_thinking(late):
+            # max_tokens came while it thought on after the server's close: thinking too, and no answer to go on
+            late_looped = True
+            finish = "stop"
+            loop_notice = ("[PolyStrata: the model kept going in circles in its thinking and was stopped. "
+                           "Ask again more narrowly, or for a picture, crop and enlarge the part to read.]")
+            print(f"[strata] max tokens came while the model thought on after the server closed its thinking "
+                  f"({len(late)} characters held): ended as \"stop\" with a notice, the held text sent as reasoning",
+                  flush=True)
         if late:                                    # no </think> of its own came: the held text was the answer
-            yield "event", Event("content", late)
+            yield "event", Event("reasoning" if late_looped else "content", late)
+        if loop_notice:
+            yield "event", Event("content", loop_notice)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 yield "event", ev
@@ -12014,7 +12110,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
-                       else "qwen4" if svc.qwen4 else None)
+                       else "qwen4" if svc.qwen4 else "glm" if svc.call_format == "glm" else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         requested = cfg.get("parallel")

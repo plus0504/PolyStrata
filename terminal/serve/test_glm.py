@@ -135,3 +135,76 @@ class ServiceForGlm(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuotedEnd(unittest.TestCase):
+    """2026-12-21: GLM 5.3 Flash, thinking about code that handles the tag, wrote "the model's own `</think>`"; the
+    tokenizer makes that the same token as a real end, and the rest of its thinking went out as the answer, past the
+    thinking budget.  A tag inside an open inline-code span, quoted on both sides, is thinking text; GLM's own end,
+    glued to the text before it, still ends the thinking."""
+
+    CASES = [
+        ("the model's own `</think>` closes it. Done.</think>Answer.", "the model's own `</think>` closes it. Done.",
+         "Answer."),
+        ('in code `parser.think_end or "</think>"` here.</think>ok', 'in code `parser.think_end or "</think>"` here.',
+         "ok"),
+        ("`</think>`</think>ans", "`</think>`", "ans"),
+        ('LATE_FORCE_TEXT ("\\n\\nThat is enough.\\n</think>\\n\\n") goes in. OK.</think>Done.',
+         'LATE_FORCE_TEXT ("\\n\\nThat is enough.\\n</think>\\n\\n") goes in. OK.', "Done."),
+        ('contains "That is enough; here.\\n</think>\\n\\n" - so.</think>x', 'contains "That is enough; here.\\n'
+         '</think>\\n\\n" - so.', "x"),
+        ("Plan:\n1. do it.\n</think>\n\nAnswer", "Plan:\n1. do it.\n", "Answer"),
+        ('these contain "</think>"? Check.</think>ok', 'these contain "</think>"? Check.', "ok"),
+        ("ends with `</think>\\n\\n`, fed in. Fine.</think>ok", "ends with `</think>\\n\\n`, fed in. Fine.", "ok"),
+        ('he said "no"\nthen "</think>" quoted.</think>ok', 'he said "no"\nthen "</think>" quoted.', "ok"),
+        ("Just say 'yes'</think>'yes'", "Just say 'yes'", "'yes'"),
+        ("the model's own </think>, which ends it. Next.</think>ok", "the model's own </think>, which ends it. Next.",
+         "ok"),
+        ("# no </think> of its own came\nDone.</think>ok", "# no </think> of its own came\nDone.", "ok"),
+        ("Done. </think>\n\nThe answer", "Done. ", "The answer"),
+        ("Done. </think>The answer", "Done. ", "The answer"),
+        ('writes "Let me reconsider. ... </think>" - it reads. So.</think>ok',
+         'writes "Let me reconsider. ... </think>" - it reads. So.', "ok"),
+        ('the forced "...</think>\\n\\n", then. Ok.</think>ok', 'the forced "...</think>\\n\\n", then. Ok.', "ok"),
+        ("Short.</think>Answer.", "Short.", "Answer."),
+        ('say "Paris."</think>Paris', 'say "Paris."', "Paris"),
+        ('"yes"</think>"yes"', '"yes"', '"yes"'),
+        ("`x`</think>`x`", "`x`", "`x`"),
+        ("ends with `a`.</think>`b` is it", "ends with `a`.", "`b` is it"),
+        ("draft\n```py\nx=1\n```</think>```python\nx=1\n```", "draft\n```py\nx=1\n```", "```python\nx=1\n```"),
+    ]
+
+    def test_quoted_tag_is_thinking_however_it_arrives(self):
+        for text, reasoning, content in self.CASES:
+            for step in (1, 2, 3, 10_000):
+                with self.subTest(text=text, step=step):
+                    p = OutputParser(thinking=True, call_format="glm", opened=True)
+                    evs = []
+                    for i in range(0, len(text), step):
+                        evs += p.feed(text[i:i + step])
+                    evs += p.finish("stop")
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), reasoning)
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "content"), content)
+
+
+class Effort(unittest.TestCase):
+    """GLM's template knows Low, High and Max (anything else is Max): a client's words map onto those (2026-12-21:
+    through the Qwen table "high" became "xhigh" and rendered as Max)."""
+
+    def test_client_efforts_reach_the_template(self):
+        import serve.frontend as F
+        old = F._FAMILY
+        F.use_family("glm")
+        try:
+            got = {v: F.effort_kwargs(v) for v in ("low", "medium", "high", "xhigh", "max", "none")}
+        finally:
+            F.use_family(old)
+        self.assertEqual(got, {"low": {"reasoning_effort": "low"}, "medium": {"reasoning_effort": "high"},
+                               "high": {"reasoning_effort": "high"}, "xhigh": {"reasoning_effort": "max"},
+                               "max": {"reasoning_effort": "max"}, "none": {"enable_thinking": False}})
+        tpl = Path("/home/compal/glm53/PolyStrata-data/packs/glm-3.0bit/tokenizer/chat_template.jinja")
+        if tpl.exists():
+            t = ChatTemplate(str(tpl))
+            for level, word in (("low", "Low"), ("high", "High"), ("max", "Max")):
+                self.assertIn(f"Reasoning Effort: {word}<",
+                              t.render([{"role": "user", "content": "x"}], reasoning_effort=level))

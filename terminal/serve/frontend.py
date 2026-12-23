@@ -246,6 +246,11 @@ _EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
+# GLM 5.3 Flash (its chat_template.jinja): `Reasoning Effort: Low | High | Max`, and any other value renders as Max.
+# Through the Qwen table a client's "high" became "xhigh" and "medium" stayed "medium": both rendered as Max, the
+# longest thinking, so only "low" ever reached the model (2026-12-21).
+_EFFORT_GLM = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+               "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 _FAMILY: str | None = None
 
 
@@ -265,6 +270,9 @@ def use_family(family: str | None) -> None:
         return
     if family == "qwen4":
         EFFORT.update(_EFFORT_QWEN4)
+        return
+    if family == "glm":
+        EFFORT.update(_EFFORT_GLM)
         return
     EFFORT.update(_EFFORT_QWEN)
 
@@ -2636,6 +2644,47 @@ class OutputParser:
         """The text so far leaves the next character inside a code fence, inline code or an indented code block."""
         return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1 or self._in_indented_block()
 
+    def _code_quoted_think_end(self, i: int) -> bool | None:
+        """GLM: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not its end.  GLM 5.3 Flash
+        does that when it reasons about code that handles the tag (`</think>`, "</think>", `"</think>"`, a string
+        literal "...answer.\\n</think>\\n\\n"), and its tokenizer makes every one of them the same token as a real
+        end; ending the thinking there sent the rest of the thinking out as the answer, past the thinking budget, and
+        the reply ran to max_tokens (2026-12-21).  Quoted: the tag right after an OPENING quote or backtick (an odd
+        count of it on the line so far; a backtick span is tracked across lines, outside fences) with the same quote or
+        an escape right after it, or right after a written-out escape (\\n) with an escape or a quote after it.  GLM's
+        own end is glued to the text before it, a closing quote included ('say "Paris."</think>Paris',
+        a tag between spaces is a word of a sentence ("the model's own </think>, which"),
+        '"yes"</think>"yes"', "`x`</think>`x`": even counts), so the rule of the other families (#537) does not fit.
+        None while the character after the tag has not arrived."""
+        before = self.buf[i - 1] if i else self.line[-1:]
+        head = self.line + self.buf[:i]
+        after = self.buf[i + len(self.think_end):]
+        if len(after) < 2:                                # the rules read two characters after the tag
+            return None
+        if len(head) >= 2 and head[-2] == "\\" and head[-1] in "nrt" and head[-3:-2] != "\\":
+            return after[0] in "\\\"'`"
+        if after[0] == "\\" and after[1] in "nrt":
+            # a written-out escape right after the tag ("...</think>\\n\\n"): a string literal, never GLM's answer
+            return True
+        if before in (" ", "("):
+            # mid-sentence, as in "the model's own </think>, which" or "# no </think> of its own came": GLM's own
+            # end has no space before it, and its answer starts right after the tag or on a new line
+            return after[0] in " ,;:)\"'`" or (after[0] in ".?!" and after[1] in " \n")
+        if before not in ("`", '"', "'"):
+            return False
+        if before == "`":
+            if len(head) - len(head.rstrip("`")) >= 2:    # `` or a fence glued to the tag: no quote
+                return False
+            snap = self._snap()
+            self._track(self.buf[:i])
+            line_now, ticks_now, fence_now = self.line, self.ticks, self.fence
+            self._restore(snap)
+            if fence_now or (ticks_now + line_now.count("`")) % 2 == 0:
+                return False
+        elif head.rpartition("\n")[2].count(before) % 2 == 0:   # a closing quote: GLM answers right after it
+            return False
+        return after[0] in (before, "\\")
+
     def _quoted_think_end(self, i: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
         thinking: written right after an OPENING quote or backtick and followed by anything but a line break, as in
@@ -3252,7 +3301,8 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i) if self.quotes_end else False
+                quoted = (self._quoted_think_end(i) if self.quotes_end
+                          else self._code_quoted_think_end(i) if self.call_format == "glm" else False)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
@@ -3668,8 +3718,9 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == self.think_end:   # the output ends on a held end: its end
-            self.buf, self.state = "", "content"
+        if self.state == "reasoning" and self.buf.startswith(self.think_end):   # the output ends on a held end: its end
+            # (GLM holds the tag with up to two characters after it: _code_quoted_think_end)
+            self.buf, self.state = self.buf[len(self.think_end):], "content"
         if self.state == "content" and self.call_format == "gemma":
             if self.opening and self.buf == GEMMA_THOUGHT_PREFIX:
                 self.buf = ""
